@@ -182,9 +182,35 @@ def train_pipeline():
     smt = SMOTE(random_state=42)
     X_tr_res, y_tr_res = smt.fit_resample(X_tr_raw, y_tr)
 
+    smote_before = dict(y_tr.value_counts().sort_index())
+    smote_after  = dict(y_tr_res.value_counts().sort_index())
+
     scaler = StandardScaler()
     X_tr   = scaler.fit_transform(X_tr_res)
     X_te   = scaler.transform(X_te_raw)
+
+    train_shape = X_tr.shape
+    test_shape  = X_te.shape
+
+    # ── Model Comparison (6.1) ────────────────────────────────────────────────
+    baseline_models = {
+        "Logistic Regression": LogisticRegression(random_state=42, max_iter=1000),
+        "Random Forest":       RandomForestClassifier(n_estimators=100, random_state=42),
+        "XGBoost (baseline)":  XGBClassifier(random_state=42, eval_metric="logloss", verbosity=0),
+    }
+    model_comparison = []
+    for name, m in baseline_models.items():
+        m.fit(X_tr, y_tr_res)
+        tr_acc  = m.score(X_tr, y_tr_res)
+        te_acc  = m.score(X_te, y_te)
+        auc_cmp = roc_auc_score(y_te, m.predict_proba(X_te)[:, 1])
+        model_comparison.append({
+            "Model":      name,
+            "Train Acc":  round(tr_acc, 4),
+            "Test Acc":   round(te_acc, 4),
+            "ROC-AUC":   round(auc_cmp, 4),
+            "Gap (%)":   round((tr_acc - te_acc) * 100, 2),
+        })
 
     # ── Stage 1 – Regularised XGBoost ────────────────────────────────────────
     xgb = XGBClassifier(
@@ -273,6 +299,13 @@ def train_pipeline():
         # shap
         "shap_values": shap_values,
         "X_te_inv": scaler.inverse_transform(X_te),
+        # preprocessing & modelling (new section)
+        "smote_before": smote_before,
+        "smote_after":  smote_after,
+        "train_shape":  train_shape,
+        "test_shape":   test_shape,
+        "model_comparison": model_comparison,
+        "feat_names_stage1": list(X.columns),
     }
 
 
@@ -288,6 +321,7 @@ with st.sidebar:
         [
             "🏠  Overview",
             "📊  Exploratory Analysis",
+            "🧪  Preprocessing & Modelling",
             "🤖  Model Performance",
             "🔮  Live Prediction",
             "🔬  SHAP Interpretability",
@@ -438,10 +472,12 @@ elif page == "📊  Exploratory Analysis":
                 df, x=feat, color="Machine failure",
                 color_discrete_map={0: COLORS["normal"], 1: COLORS["failure"]},
                 barmode="overlay", nbins=40, opacity=0.7,
+                histnorm="probability density",
                 template=PLOTLY_TEMPLATE,
-                title=f"Histogram: {feat}",
-                labels={"Machine failure": "Failure"},
+                title=f"Density: {feat}",
+                labels={"Machine failure": "Failure", "y": "Density"},
             )
+            fig.update_layout(yaxis_title="Density")
             st.plotly_chart(fig, use_container_width=True)
 
         with col2:
@@ -522,6 +558,225 @@ elif page == "📊  Exploratory Analysis":
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# PAGE: PREPROCESSING & MODELLING
+# ═════════════════════════════════════════════════════════════════════════════
+elif page == "🧪  Preprocessing & Modelling":
+    st.markdown("## 🧪 Preprocessing & Model Development")
+    st.markdown(
+        "Covers the leakage-free preprocessing pipeline, "
+        "baseline model comparison, and the best regularised "
+        "XGBoost with Stratified K-Fold CV."
+    )
+
+    tab1, tab2, tab3 = st.tabs([
+        "Preprocessing Pipeline",
+        "Model Comparison",
+        "Best Model – XGBoost CV",
+    ])
+
+    # ── TAB 1: Preprocessing ─────────────────────────────────────────────────
+    with tab1:
+        st.markdown("### Preprocessing Pipeline (Stage 1)")
+        st.markdown(
+            "Four leakage-free steps applied in order: **split → encode → SMOTE → scale**. "
+            "All transformers are fitted exclusively on training data."
+        )
+
+        # Pipeline steps diagram
+        steps = [
+            ("1️⃣  Stratified Split",
+             "80 / 20 split preserving the 3.4 % failure ratio",
+             "#1e3a5f", "#60a5fa"),
+            ("2️⃣  OrdinalEncoder",
+             "Encode machine Type (L→0, M→1, H→2) — fit on train only",
+             "#1a3a2a", "#4ade80"),
+            ("3️⃣  SMOTE",
+             "Oversample minority class on train only to balance classes",
+             "#3b1f00", "#fb923c"),
+            ("4️⃣  StandardScaler",
+             "Z-score normalise — fit on SMOTE train, applied to test",
+             "#2d1b4e", "#a78bfa"),
+        ]
+        cols = st.columns(4)
+        for col, (title, desc, bg, fg) in zip(cols, steps):
+            col.markdown(
+                f"<div style='background:{bg};border:1px solid {fg};"
+                f"border-radius:10px;padding:14px;text-align:center;height:130px'>"
+                f"<b style='color:{fg};font-size:14px'>{title}</b><br>"
+                f"<small style='color:#cbd5e1'>{desc}</small></div>",
+                unsafe_allow_html=True,
+            )
+
+        st.markdown("---")
+
+        # Split & SMOTE stats
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Train samples (raw)",   f"{mdl['smote_before'][0] + mdl['smote_before'][1]:,}")
+        c2.metric("Test samples",          f"{mdl['test_shape'][0]:,}")
+        c3.metric("Train after SMOTE",     f"{mdl['train_shape'][0]:,}")
+        c4.metric("Features",              f"{mdl['train_shape'][1]}")
+
+        st.markdown("#### SMOTE – Class Balance Before vs After")
+        smote_df = pd.DataFrame({
+            "Class":  ["Normal (0)", "Failure (1)"],
+            "Before SMOTE": [mdl["smote_before"][0], mdl["smote_before"][1]],
+            "After SMOTE":  [mdl["smote_after"][0],  mdl["smote_after"][1]],
+        })
+        fig_smote = go.Figure()
+        for col_name, color in [("Before SMOTE", "#38bdf8"), ("After SMOTE", "#4ade80")]:
+            fig_smote.add_trace(go.Bar(
+                name=col_name,
+                x=smote_df["Class"],
+                y=smote_df[col_name],
+                text=smote_df[col_name].map(lambda v: f"{v:,}"),
+                textposition="outside",
+                marker_color=color,
+            ))
+        fig_smote.update_layout(
+            barmode="group",
+            template=PLOTLY_TEMPLATE,
+            height=370,
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            yaxis_title="Sample Count",
+        )
+        st.plotly_chart(fig_smote, use_container_width=True)
+
+        st.info(
+            "💡 **Data-leakage prevention:** `OrdinalEncoder`, `SMOTE`, and "
+            "`StandardScaler` are all fitted **only on the training split**. "
+            "The test set is transformed with the already-fitted objects.",
+            icon=None,
+        )
+
+    # ── TAB 2: Model Comparison ───────────────────────────────────────────────
+    with tab2:
+        st.markdown("### Baseline Model Comparison")
+        st.markdown(
+            "Three classifiers trained on the SMOTE-balanced, scaled training set "
+            "and evaluated on the held-out test set."
+        )
+
+        cmp_df = pd.DataFrame(mdl["model_comparison"])
+
+        # Summary table
+        st.markdown("#### Summary Table")
+        styled = cmp_df.set_index("Model")
+        st.dataframe(styled, use_container_width=True)
+
+        # Overfitting gap bar
+        fig_gap = px.bar(
+            cmp_df, x="Model", y="Gap (%)",
+            color="Gap (%)", color_continuous_scale="Reds",
+            text=cmp_df["Gap (%)"].map(lambda v: f"{v:.2f}%"),
+            template=PLOTLY_TEMPLATE,
+            title="Overfitting Gap (Train Acc − Test Acc) — lower is better",
+        )
+        fig_gap.update_traces(textposition="outside")
+        fig_gap.update_layout(height=320, showlegend=False, coloraxis_showscale=False)
+        st.plotly_chart(fig_gap, use_container_width=True)
+
+        st.info(
+            "📌 **Takeaway:** Random Forest and XGBoost both achieve strong AUC scores, "
+            "but XGBoost is selected for regularisation — `gamma`, `min_child_weight`, "
+            "and `reg_lambda` are tuned next to reduce the overfitting gap.",
+            icon=None,
+        )
+
+    # ── TAB 3: Best Model CV ──────────────────────────────────────────────────
+    with tab3:
+        st.markdown("### Best Model: Regularised XGBoost with Stratified K-Fold CV")
+        st.markdown(
+            "A regularised XGBoost (γ=2, λ=5, `min_child_weight=10`) is evaluated "
+            "with 5-fold Stratified K-Fold CV on the SMOTE training set."
+        )
+
+        # Hyperparameters
+        st.markdown("#### Hyperparameter Configuration")
+        hparams = {
+            "n_estimators": 400, "max_depth": 5, "learning_rate": 0.1,
+            "gamma": 2, "min_child_weight": 10, "subsample": 0.8,
+            "colsample_bytree": 0.8, "reg_lambda": 5,
+        }
+        hp_df = pd.DataFrame(list(hparams.items()), columns=["Parameter", "Value"])
+        col_hp, col_why = st.columns(2)
+        with col_hp:
+            st.dataframe(hp_df, use_container_width=True, hide_index=True)
+        with col_why:
+            explanations = {
+                "n_estimators":    "More trees; early-stopping not used here",
+                "max_depth":       "Limits tree depth → less overfitting",
+                "learning_rate":   "Shrinks each tree's contribution",
+                "gamma":           "Min loss reduction to split — key regulariser",
+                "min_child_weight":"Min sum of instance weight per leaf",
+                "subsample":       "Row sampling per tree → variance reduction",
+                "colsample_bytree":"Feature sampling per tree → decorrelation",
+                "reg_lambda":      "L2 regularisation on leaf weights",
+            }
+            why_df = pd.DataFrame(list(explanations.items()), columns=["Parameter", "Purpose"])
+            st.dataframe(why_df, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
+
+        # Per-fold AUC bar chart
+        st.markdown("#### 5-Fold Stratified CV – AUC per Fold")
+        cv_aucs = mdl["cv_aucs"]
+        fold_df = pd.DataFrame({
+            "Fold": [f"Fold {i+1}" for i in range(len(cv_aucs))],
+            "AUC":  cv_aucs,
+        })
+        mean_auc = float(np.mean(cv_aucs))
+        std_auc  = float(np.std(cv_aucs))
+
+        fig_cv = go.Figure()
+        fig_cv.add_trace(go.Bar(
+            x=fold_df["Fold"], y=fold_df["AUC"],
+            text=fold_df["AUC"].map(lambda v: f"{v:.4f}"),
+            textposition="outside",
+            marker_color=[
+                "#4ade80" if v >= mean_auc else "#38bdf8"
+                for v in cv_aucs
+            ],
+            name="Fold AUC",
+        ))
+        fig_cv.add_hline(
+            y=mean_auc,
+            line_dash="dash", line_color="#f59e0b", line_width=2,
+            annotation_text=f"Mean AUC = {mean_auc:.4f}",
+            annotation_position="top right",
+            annotation_font_color="#f59e0b",
+        )
+        fig_cv.update_layout(
+            template=PLOTLY_TEMPLATE,
+            height=380,
+            yaxis=dict(
+                range=[max(0, mean_auc - 0.05), min(1.01, mean_auc + 0.05)],
+                title="ROC-AUC",
+            ),
+            title="AUC per Fold — green bars exceed mean",
+        )
+        st.plotly_chart(fig_cv, use_container_width=True)
+
+        # Summary metrics
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Mean CV AUC",  f"{mean_auc:.4f}")
+        c2.metric("Std CV AUC",   f"± {std_auc:.4f}")
+        c3.metric("Final Test AUC", f"{mdl['auc']:.4f}")
+
+        # Variance table
+        st.markdown("#### Fold-by-Fold Results")
+        fold_detail = fold_df.copy()
+        fold_detail["Δ from Mean"] = (fold_detail["AUC"] - mean_auc).round(5)
+        fold_detail["AUC"] = fold_detail["AUC"].round(5)
+        st.dataframe(fold_detail, use_container_width=True, hide_index=True)
+
+        st.success(
+            f"✅ **Low variance across folds (σ = {std_auc:.4f})** confirms the model "
+            "generalises stably. The final model is refitted on the full training set "
+            "before test evaluation."
+        )
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # PAGE: MODEL PERFORMANCE
 # ═════════════════════════════════════════════════════════════════════════════
 elif page == "🤖  Model Performance":
@@ -586,19 +841,6 @@ elif page == "🤖  Model Performance":
             pd.DataFrame(report).T.round(4).drop(columns=["support"], errors="ignore"),
             use_container_width=True,
         )
-
-        st.markdown("#### Cross-Validation AUC per Fold")
-        fig3 = px.bar(
-            x=[f"Fold {i+1}" for i in range(5)], y=mdl["cv_aucs"],
-            text=[f"{v:.4f}" for v in mdl["cv_aucs"]],
-            color=mdl["cv_aucs"], color_continuous_scale="Blues",
-            template=PLOTLY_TEMPLATE,
-        )
-        fig3.add_hline(y=np.mean(mdl["cv_aucs"]), line_dash="dash",
-                       line_color="#f59e0b", annotation_text="Mean")
-        fig3.update_traces(textposition="outside")
-        fig3.update_layout(yaxis_range=[0.9, 1.0], showlegend=False)
-        st.plotly_chart(fig3, use_container_width=True)
 
     # ── TAB 2: Stage 2 ────────────────────────────────────────────────────────
     with tab2:
@@ -822,7 +1064,7 @@ elif page == "🔬  SHAP Interpretability":
         "Values are shown in real engineering units (°C, rpm, Nm, W, min)."
     )
 
-    tab1, tab2, tab3 = st.tabs(["Summary Plot", "Feature Importance Bar", "Individual Waterfall"])
+    tab1, tab2 = st.tabs(["Summary Plot", "Feature Importance Bar"])
 
     feat_names = list(mdl["feat_cols"])
 
@@ -860,43 +1102,4 @@ elif page == "🔬  SHAP Interpretability":
             title="Mean Absolute SHAP Value per Feature",
         )
         fig.update_layout(height=500, showlegend=False, coloraxis_showscale=False)
-        st.plotly_chart(fig, use_container_width=True)
-
-    with tab3:
-        st.markdown("#### Waterfall Plot – Single Prediction")
-        idx = st.slider(
-            "Select test-set sample index",
-            0, len(mdl["X_te"]) - 1, 0,
-        )
-        true_label = int(mdl["y_te"].iloc[idx])
-        pred_prob  = float(mdl["xgb"].predict_proba(mdl["X_te"][[idx]])[:, 1][0])
-
-        st.markdown(
-            f"**True label:** {'Failure 🔴' if true_label else 'Normal 🟢'}  &nbsp;&nbsp; "
-            f"**Predicted probability:** {pred_prob*100:.1f}%",
-            unsafe_allow_html=True,
-        )
-
-        shap_df = pd.DataFrame({
-            "Feature": feat_names,
-            "SHAP value": mdl["shap_values"][idx],
-            "Feature value": mdl["X_te_inv"][idx],
-        }).sort_values("SHAP value", key=abs, ascending=True).tail(10)
-
-        shap_df["Direction"] = shap_df["SHAP value"].apply(
-            lambda v: "Towards Failure" if v > 0 else "Towards Normal"
-        )
-        fig = px.bar(
-            shap_df, x="SHAP value", y="Feature",
-            orientation="h", color="Direction",
-            color_discrete_map={
-                "Towards Failure": COLORS["failure"],
-                "Towards Normal":  COLORS["normal"],
-            },
-            text=shap_df["Feature value"].round(2),
-            template=PLOTLY_TEMPLATE,
-            title=f"Top-10 SHAP Contributions – Sample #{idx}",
-        )
-        fig.update_traces(textposition="outside")
-        fig.update_layout(height=420)
         st.plotly_chart(fig, use_container_width=True)
